@@ -1,0 +1,33 @@
+{
+  "native_name": "العربية",
+  "english_name": "Arabic",
+  "strings": {
+    "settings": "الإعدادات",
+    "settings_title": "إعدادات التطبيق",
+    "theme_label": "المظهر",
+    "theme_dark": "داكن",
+    "theme_light": "فاتح",
+    "theme_system": "النظام",
+    "language_label": "اللغة",
+    "open_folder": "فتح المجلد",
+    "download_dir_label": "مجلد التنزيل",
+    "browse": "استعراض...",
+    "save": "حفظ",
+    "cancel": "إلغاء",
+    "url_placeholder": "الصق رابط الفيديو...",
+    "video": "فيديو",
+    "audio": "صوت",
+    "copy": "نسخ",
+    "copied": "تم النسخ",
+    "waiting_output": "بانتظار مخرجات yt-dlp...",
+    "merging_mp4": "جارٍ الدمج إلى MP4...",
+    "converting_mp3": "جارٍ التحويل إلى MP3...",
+    "embedding_meta": "جارٍ تضمين الصورة المصغرة والبيانات الوصفية...",
+    "processing": "جارٍ المعالجة...",
+    "done_log_hint": "[اكتمل] تمت المعالجة. أغلق نافذة الإشعار للعودة إلى الشاشة الرئيسية.",
+    "done_title": "اكتمل التنزيل",
+    "done_audio_default": "اكتمل تنزيل الصوت",
+    "done_video_default": "اكتمل تنزيل الفيديو",
+    "waiting_close_dialog": "100.0% (أغلق نافذة الإشعار)"
+  }
+}

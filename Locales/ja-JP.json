@@ -1,0 +1,33 @@
+{
+  "native_name": "日本語",
+  "english_name": "Japanese",
+  "strings": {
+    "settings": "設定",
+    "settings_title": "アプリケーション設定",
+    "theme_label": "テーマ",
+    "theme_dark": "ダーク",
+    "theme_light": "ライト",
+    "theme_system": "システムに従う",
+    "language_label": "言語",
+    "open_folder": "フォルダーを開く",
+    "download_dir_label": "保存先フォルダー",
+    "browse": "参照...",
+    "save": "保存",
+    "cancel": "キャンセル",
+    "url_placeholder": "動画の URL を貼り付け...",
+    "video": "映像",
+    "audio": "音声",
+    "copy": "コピー",
+    "copied": "コピー済み",
+    "waiting_output": "yt-dlp の出力を待機中...",
+    "merging_mp4": "MP4 に結合中...",
+    "converting_mp3": "MP3 に変換中...",
+    "embedding_meta": "サムネイルとメタデータを埋め込み中...",
+    "processing": "処理中...",
+    "done_log_hint": "[完了] 処理が完了しました。通知ダイアログを閉じるとメイン画面に戻ります。",
+    "done_title": "ダウンロード完了",
+    "done_audio_default": "音声のダウンロードが完了しました",
+    "done_video_default": "映像のダウンロードが完了しました",
+    "waiting_close_dialog": "100.0%（通知ダイアログを閉じてください）"
+  }
+}

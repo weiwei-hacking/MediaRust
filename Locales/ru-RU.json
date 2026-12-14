@@ -1,0 +1,33 @@
+{
+  "native_name": "Русский",
+  "english_name": "Russian",
+  "strings": {
+    "settings": "Настройки",
+    "settings_title": "Настройки приложения",
+    "theme_label": "Тема",
+    "theme_dark": "Тёмная",
+    "theme_light": "Светлая",
+    "theme_system": "Системная",
+    "language_label": "Язык",
+    "open_folder": "Открыть папку",
+    "download_dir_label": "Папка загрузки",
+    "browse": "Обзор...",
+    "save": "Сохранить",
+    "cancel": "Отмена",
+    "url_placeholder": "Вставьте ссылку на видео...",
+    "video": "Видео",
+    "audio": "Аудио",
+    "copy": "Копировать",
+    "copied": "Скопировано",
+    "waiting_output": "Ожидание вывода yt-dlp...",
+    "merging_mp4": "Объединение в MP4...",
+    "converting_mp3": "Конвертация в MP3...",
+    "embedding_meta": "Встраивание обложки и метаданных...",
+    "processing": "Обработка...",
+    "done_log_hint": "[Готово] Обработка завершена. Закройте окно уведомления, чтобы вернуться на главный экран.",
+    "done_title": "Загрузка завершена",
+    "done_audio_default": "Загрузка аудио завершена",
+    "done_video_default": "Загрузка видео завершена",
+    "waiting_close_dialog": "100.0% (Закройте окно уведомления)"
+  }
+}

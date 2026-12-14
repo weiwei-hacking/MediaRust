@@ -1,0 +1,33 @@
+{
+  "native_name": "한국어",
+  "english_name": "Korean",
+  "strings": {
+    "settings": "설정",
+    "settings_title": "애플리케이션 설정",
+    "theme_label": "테마",
+    "theme_dark": "다크",
+    "theme_light": "라이트",
+    "theme_system": "시스템",
+    "language_label": "언어",
+    "open_folder": "폴더 열기",
+    "download_dir_label": "다운로드 폴더",
+    "browse": "찾아보기...",
+    "save": "저장",
+    "cancel": "취소",
+    "url_placeholder": "동영상 URL 붙여넣기...",
+    "video": "비디오",
+    "audio": "오디오",
+    "copy": "복사",
+    "copied": "복사됨",
+    "waiting_output": "yt-dlp 출력을 기다리는 중...",
+    "merging_mp4": "MP4로 병합 중...",
+    "converting_mp3": "MP3로 변환 중...",
+    "embedding_meta": "썸네일 및 메타데이터 삽입 중...",
+    "processing": "처리 중...",
+    "done_log_hint": "[완료] 처리가 완료되었습니다. 기본 화면으로 돌아가려면 알림 창을 닫으세요.",
+    "done_title": "다운로드 완료",
+    "done_audio_default": "오디오 다운로드 완료",
+    "done_video_default": "비디오 다운로드 완료",
+    "waiting_close_dialog": "100.0% (알림 창을 닫아주세요)"
+  }
+}

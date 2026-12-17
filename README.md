@@ -37,7 +37,7 @@ This is a online video and audio downloader, the core uses yt-dlp, capable of ha
 
 ## Download
 
-MediaRust needs **Windows 10+ & yt-dlp & ffmpeg**.
+MediaRust needs **Windows 10+ & yt-dlp & ffmpeg & deno**.
 
 1. Install `yt-dlp` & `ffmpeg` & `deno` with winget command `winget install -e yt-dlp` 
 2. Download `MediaRust.exe` from [Releases](https://github.com/weiwei-hacking/MediaRust/releases/latest).

@@ -12,8 +12,11 @@ use std::fs;
 use std::io::{BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, SystemTime};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -83,11 +86,13 @@ struct AppSettings {
     download_dir: String,
 }
 
+const LOCALE_SYSTEM: &str = "system";
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
-            locale: "en-US".to_string(),
+            locale: LOCALE_SYSTEM.to_string(),
             download_dir: default_downloads_dir_string(),
         }
     }
@@ -113,6 +118,7 @@ struct AppState {
     settings: AppSettings,
     saved_snapshot: AppSettings,
     system_is_light: bool,
+    system_locale: String,
     is_settings_open: bool,
     is_lang_dropdown_open: bool,
     locales: Vec<LoadedLocale>,
@@ -128,6 +134,9 @@ struct AppState {
     is_post_processing: bool,
     post_stage_label: String,
     download_child: Option<Child>,
+    download_started_at: Option<SystemTime>,
+    completed_file_path: Option<String>,
+    done_dialog_hwnd: Arc<AtomicIsize>,
     ui_icons: HashMap<IconKind, TextureHandle>,
     log_view_progress: f32,
     rx: Option<Receiver<WorkerMsg>>,
@@ -190,6 +199,7 @@ fn build_default_en_us_locale() -> LocaleFile {
     s.insert("theme_light".into(), "Light".into());
     s.insert("theme_system".into(), "System".into());
     s.insert("language_label".into(), "Language".into());
+    s.insert("language_system".into(), "System".into());
     s.insert("open_folder".into(), "Open Folder".into());
     s.insert("download_dir_label".into(), "Download Folder".into());
     s.insert("browse".into(), "Browse...".into());
@@ -216,6 +226,9 @@ fn build_default_en_us_locale() -> LocaleFile {
         "waiting_close_dialog".into(),
         "100.0% (Close notification dialog)".into(),
     );
+    s.insert("done_btn".into(), "Done".into());
+    s.insert("open_file_location".into(), "Open File Location".into());
+    s.insert("ok".into(), "OK".into());
 
     LocaleFile {
         native_name: "English".into(),
@@ -383,67 +396,89 @@ fn online_font_sources() -> Vec<(&'static str, &'static str)> {
 
 fn apply_loaded_fonts_to_context(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let mut loaded_count = 0usize;
+    let mut prop_priority: Vec<String> = Vec::new();
+    let mut mono_priority: Vec<String> = Vec::new();
 
-    // 1. 優先載入 %localappdata%\MediaRust\Fonts 快取的線上字型
+    // 1. 優先載入具備一定粗度（Semibold / Medium / Bold）的系統字型，
+    //    置於 egui 預設的 Ubuntu-Light 之前，避免中英文字重不一或反鋸齒發糊
+    let proportional_candidates = [
+        r"C:\Windows\Fonts\seguisb.ttf",   // Segoe UI Semibold（拉丁字母清晰粗細適中）
+        r"C:\Windows\Fonts\msjhbd.ttc",    // 微軟正黑體 粗體（繁體中文）
+        r"C:\Windows\Fonts\msyhbd.ttc",    // 微軟雅黑 粗體（簡體中文）
+        r"C:\Windows\Fonts\YuGothB.ttc",   // Yu Gothic Bold（日文）
+        r"C:\Windows\Fonts\meiryob.ttc",   // Meiryo Bold（日文備援）
+        r"C:\Windows\Fonts\malgunbd.ttf",  // Malgun Gothic Bold（韓文）
+        r"C:\Windows\Fonts\arialbd.ttf",   // Arial Bold（多語系備援）
+        r"C:\Windows\Fonts\tahomabd.ttf",  // Tahoma Bold（阿拉伯文等備援）
+        r"C:\Windows\Fonts\msjh.ttc",
+        r"C:\Windows\Fonts\malgun.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ];
+
+    for (idx, path) in proportional_candidates.iter().enumerate() {
+        if let Ok(bytes) = fs::read(path) {
+            if !bytes.is_empty() {
+                let name = format!("ui_bold_font_{idx}");
+                fonts
+                    .font_data
+                    .insert(name.clone(), FontData::from_owned(bytes));
+                prop_priority.push(name);
+            }
+        }
+    }
+
+    // 2. 等寬日誌區字型（Consolas Bold / Cascadia Mono 優先，再接續粗體 CJK）
+    let mono_candidates = [
+        r"C:\Windows\Fonts\consolab.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ];
+    for (idx, path) in mono_candidates.iter().enumerate() {
+        if let Ok(bytes) = fs::read(path) {
+            if !bytes.is_empty() {
+                let name = format!("mono_bold_font_{idx}");
+                fonts
+                    .font_data
+                    .insert(name.clone(), FontData::from_owned(bytes));
+                mono_priority.push(name);
+            }
+        }
+    }
+    mono_priority.extend(prop_priority.iter().cloned());
+
+    // 3. 線上快取字型作為後備（補齊本機可能缺少的罕見語系字元）
+    let mut online_fallbacks: Vec<String> = Vec::new();
     let cache_dir = fonts_cache_dir();
     if let Ok(entries) = fs::read_dir(&cache_dir) {
-        for entry in entries.flatten() {
+        for (idx, entry) in entries.flatten().enumerate() {
             let path = entry.path();
             if path.is_file() {
                 if let Ok(bytes) = fs::read(&path) {
                     if !bytes.is_empty() {
-                        let name = format!("online_font_{loaded_count}");
+                        let name = format!("online_font_{idx}");
                         fonts
                             .font_data
                             .insert(name.clone(), FontData::from_owned(bytes));
-                        fonts
-                            .families
-                            .entry(FontFamily::Proportional)
-                            .or_default()
-                            .push(name.clone());
-                        fonts
-                            .families
-                            .entry(FontFamily::Monospace)
-                            .or_default()
-                            .push(name);
-                        loaded_count += 1;
+                        online_fallbacks.push(name);
                     }
                 }
             }
         }
     }
 
-    // 2. 補充本機系統字型作為後備
-    let local_candidates = [
-        r"C:\Windows\Fonts\malgun.ttf",
-        r"C:\Windows\Fonts\msjh.ttc",
-        r"C:\Windows\Fonts\msjhbd.ttc",
-        r"C:\Windows\Fonts\mingliu.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\tahoma.ttf",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    ];
+    if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+        let existing = std::mem::take(fam);
+        fam.extend(prop_priority);
+        fam.extend(online_fallbacks.iter().cloned());
+        fam.extend(existing);
+    }
 
-    for (idx, path) in local_candidates.iter().enumerate() {
-        if let Ok(bytes) = fs::read(path) {
-            let name = format!("local_font_{idx}");
-            fonts
-                .font_data
-                .insert(name.clone(), FontData::from_owned(bytes));
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .push(name.clone());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push(name);
-        }
+    if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
+        let existing = std::mem::take(fam);
+        fam.extend(mono_priority);
+        fam.extend(online_fallbacks);
+        fam.extend(existing);
     }
 
     ctx.set_fonts(fonts);
@@ -485,11 +520,43 @@ fn spawn_online_fonts_sync(tx: Sender<WorkerMsg>) {
     });
 }
 
+fn spawn_yt_dlp_silent_update() {
+    thread::spawn(|| {
+        let _ = make_hidden_command("yt-dlp")
+            .arg("-U")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
+}
+
 fn open_folder_in_explorer(dir_path: &PathBuf) {
     let _ = fs::create_dir_all(dir_path);
     #[cfg(windows)]
     {
         let _ = make_hidden_command("explorer.exe").arg(dir_path).spawn();
+    }
+}
+
+fn open_file_location_and_select(path: &str) {
+    #[cfg(windows)]
+    {
+        let normalized = path.replace('/', "\\");
+        let p = PathBuf::from(&normalized);
+        if p.is_file() {
+            let _ = make_hidden_command("explorer.exe")
+                .raw_arg(format!("/select,\"{}\"", normalized))
+                .spawn();
+        } else if p.is_dir() {
+            let _ = make_hidden_command("explorer.exe").arg(&normalized).spawn();
+        } else if let Some(parent) = p.parent() {
+            let _ = make_hidden_command("explorer.exe").arg(parent).spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
     }
 }
 
@@ -513,12 +580,10 @@ fn load_or_create_settings(locales: &[LoadedLocale]) -> AppSettings {
         settings.download_dir = default_downloads_dir_string();
     }
 
-    if !locales.iter().any(|l| l.code == settings.locale) {
-        if let Some(en) = locales.iter().find(|l| l.code == "en-US") {
-            settings.locale = en.code.clone();
-        } else if let Some(first) = locales.first() {
-            settings.locale = first.code.clone();
-        }
+    if !settings.locale.eq_ignore_ascii_case(LOCALE_SYSTEM)
+        && !locales.iter().any(|l| l.code == settings.locale)
+    {
+        settings.locale = LOCALE_SYSTEM.to_string();
     }
 
     settings
@@ -562,6 +627,119 @@ fn query_system_is_light_once() -> bool {
 #[cfg(not(windows))]
 fn query_system_is_light_once() -> bool {
     false
+}
+
+#[cfg(windows)]
+fn query_system_locale_once() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 1 {
+        let s = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+        if !s.trim().is_empty() {
+            return s;
+        }
+    }
+    "en-US".to_string()
+}
+
+#[cfg(not(windows))]
+fn query_system_locale_once() -> String {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = env::var(var) {
+            let trimmed = val.split('.').next().unwrap_or("").trim();
+            if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
+                return trimmed.replace('_', "-");
+            }
+        }
+    }
+    "en-US".to_string()
+}
+
+fn normalize_locale_code(code: &str) -> String {
+    code.trim().replace('_', "-").to_ascii_lowercase()
+}
+
+fn resolve_locale_index(locales: &[LoadedLocale], setting: &str, system_locale: &str) -> usize {
+    let fallback_en = || {
+        locales
+            .iter()
+            .position(|l| normalize_locale_code(&l.code) == "en-us")
+            .or_else(|| {
+                locales
+                    .iter()
+                    .position(|l| normalize_locale_code(&l.code).starts_with("en"))
+            })
+            .unwrap_or(0)
+    };
+
+    if !setting.eq_ignore_ascii_case(LOCALE_SYSTEM) {
+        let target = normalize_locale_code(setting);
+        if let Some(idx) = locales
+            .iter()
+            .position(|l| normalize_locale_code(&l.code) == target)
+        {
+            return idx;
+        }
+        return fallback_en();
+    }
+
+    let sys_norm = normalize_locale_code(system_locale);
+    if sys_norm.is_empty() {
+        return fallback_en();
+    }
+
+    // 1. 完全比對（忽略大小寫與 _ / - 差異，例如 zh-TW 與 zh_TW）
+    if let Some(idx) = locales
+        .iter()
+        .position(|l| normalize_locale_code(&l.code) == sys_norm)
+    {
+        return idx;
+    }
+
+    // 2. 處理繁體 / 簡體中文常見變體（如 zh-hant-tw / zh-hans-cn）
+    if sys_norm.starts_with("zh") {
+        let preferred: &[&str] = if sys_norm.contains("hant")
+            || sys_norm.contains("tw")
+            || sys_norm.contains("hk")
+            || sys_norm.contains("mo")
+        {
+            &["zh-tw", "zh-hk", "zh-hant"]
+        } else if sys_norm.contains("hans")
+            || sys_norm.contains("cn")
+            || sys_norm.contains("sg")
+        {
+            &["zh-cn", "zh-sg", "zh-hans"]
+        } else {
+            &[]
+        };
+        for cand in preferred {
+            if let Some(idx) = locales
+                .iter()
+                .position(|l| normalize_locale_code(&l.code) == *cand)
+            {
+                return idx;
+            }
+        }
+    }
+
+    // 3. 主語系比對（例如 ja-jp 對應 ja，或 en-gb 對應 en-us）
+    let sys_lang = sys_norm.split('-').next().unwrap_or("");
+    if !sys_lang.is_empty() {
+        if let Some(idx) = locales.iter().position(|l| {
+            let c = normalize_locale_code(&l.code);
+            c == sys_lang || c.split('-').next() == Some(sys_lang)
+        }) {
+            return idx;
+        }
+    }
+
+    // 4. 都找不到時回退預設 English
+    fallback_en()
 }
 
 fn is_dark_theme(mode: ThemeMode, system_is_light: bool) -> bool {
@@ -765,14 +943,17 @@ impl Default for AppState {
         let settings = load_or_create_settings(&locales);
         let saved_snapshot = settings.clone();
         let system_is_light = query_system_is_light_once();
+        let system_locale = query_system_locale_once();
         let (bg_tx, bg_rx) = mpsc::channel();
         spawn_github_locales_sync(bg_tx.clone());
         spawn_online_fonts_sync(bg_tx);
+        spawn_yt_dlp_silent_update();
 
         Self {
             settings,
             saved_snapshot,
             system_is_light,
+            system_locale,
             is_settings_open: false,
             is_lang_dropdown_open: false,
             locales,
@@ -788,6 +969,9 @@ impl Default for AppState {
             is_post_processing: false,
             post_stage_label: String::new(),
             download_child: None,
+            download_started_at: None,
+            completed_file_path: None,
+            done_dialog_hwnd: Arc::new(AtomicIsize::new(0)),
             ui_icons: HashMap::new(),
             log_view_progress: 0.0,
             rx: None,
@@ -852,7 +1036,41 @@ fn spawn_stream_reader<R: Read + Send + 'static>(reader: R, tx: Sender<WorkerMsg
 }
 
 #[cfg(windows)]
-fn show_completion_dialog_and_notify(title: String, message: String, tx: Sender<WorkerMsg>) {
+fn close_native_dialog(hwnd_store: &Arc<AtomicIsize>) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PostMessageW(
+            hwnd: *mut core::ffi::c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> i32;
+    }
+
+    const WM_COMMAND: u32 = 0x0111;
+    const IDNO: usize = 7;
+    let raw = hwnd_store.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            PostMessageW(raw as *mut core::ffi::c_void, WM_COMMAND, IDNO, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn close_native_dialog(_hwnd_store: &Arc<AtomicIsize>) {}
+
+#[cfg(windows)]
+fn show_completion_dialog_and_notify(
+    title: String,
+    message: String,
+    file_path: String,
+    open_btn_label: String,
+    ok_btn_label: String,
+    hwnd_store: Arc<AtomicIsize>,
+    tx: Sender<WorkerMsg>,
+) {
+    use std::cell::RefCell;
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "user32")]
@@ -863,9 +1081,179 @@ fn show_completion_dialog_and_notify(title: String, message: String, tx: Sender<
             caption: *const u16,
             utype: u32,
         ) -> i32;
+        fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: unsafe extern "system" fn(i32, usize, isize) -> isize,
+            hmod: *mut core::ffi::c_void,
+            dw_thread_id: u32,
+        ) -> *mut core::ffi::c_void;
+        fn UnhookWindowsHookEx(hhk: *mut core::ffi::c_void) -> i32;
+        fn CallNextHookEx(
+            hhk: *mut core::ffi::c_void,
+            ncode: i32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn SetDlgItemTextW(
+            hdlg: *mut core::ffi::c_void,
+            nid_dlg_item: i32,
+            lp_string: *const u16,
+        ) -> i32;
+        fn GetDlgItem(hdlg: *mut core::ffi::c_void, nid_dlg_item: i32) -> *mut core::ffi::c_void;
+        fn GetWindowRect(hwnd: *mut core::ffi::c_void, lp_rect: *mut Rect) -> i32;
+        fn ScreenToClient(hwnd: *mut core::ffi::c_void, lp_point: *mut Point) -> i32;
+        fn MoveWindow(
+            hwnd: *mut core::ffi::c_void,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            b_repaint: i32,
+        ) -> i32;
+        fn GetDC(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn ReleaseDC(hwnd: *mut core::ffi::c_void, hdc: *mut core::ffi::c_void) -> i32;
+        fn SendMessageW(
+            hwnd: *mut core::ffi::c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn SelectObject(
+            hdc: *mut core::ffi::c_void,
+            h: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn GetTextExtentPoint32W(
+            hdc: *mut core::ffi::c_void,
+            lp_string: *const u16,
+            c: i32,
+            psizl: *mut Size,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Size {
+        cx: i32,
+        cy: i32,
+    }
+
+    struct HookCtx {
+        hook: *mut core::ffi::c_void,
+        open_label_w: Vec<u16>,
+        ok_label_w: Vec<u16>,
+        hwnd_store: Arc<AtomicIsize>,
+    }
+
+    thread_local! {
+        static HOOK_CTX: RefCell<Option<HookCtx>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn cbt_proc(ncode: i32, wparam: usize, lparam: isize) -> isize {
+        const HCBT_ACTIVATE: i32 = 5;
+        const IDYES: i32 = 6;
+        const IDNO: i32 = 7;
+        const WM_GETFONT: u32 = 0x0031;
+
+        let mut next_hook = std::ptr::null_mut();
+        HOOK_CTX.with(|cell| {
+            if let Some(ctx) = cell.borrow().as_ref() {
+                next_hook = ctx.hook;
+                if ncode == HCBT_ACTIVATE {
+                    let hwnd = wparam as *mut core::ffi::c_void;
+                    ctx.hwnd_store.store(hwnd as isize, Ordering::SeqCst);
+                    unsafe {
+                        SetDlgItemTextW(hwnd, IDYES, ctx.open_label_w.as_ptr());
+                        SetDlgItemTextW(hwnd, IDNO, ctx.ok_label_w.as_ptr());
+
+                        // 依實際文字寬度自動加寬左側「開啟檔案位置」按鈕，避免文字被裁切
+                        let btn_yes = GetDlgItem(hwnd, IDYES);
+                        if !btn_yes.is_null() {
+                            let mut rc = Rect {
+                                left: 0,
+                                top: 0,
+                                right: 0,
+                                bottom: 0,
+                            };
+                            if GetWindowRect(btn_yes, &mut rc) != 0 {
+                                let cur_w = rc.right - rc.left;
+                                let cur_h = rc.bottom - rc.top;
+                                let mut pt = Point {
+                                    x: rc.left,
+                                    y: rc.top,
+                                };
+                                ScreenToClient(hwnd, &mut pt);
+
+                                let mut needed_w = cur_w;
+                                let hdc = GetDC(btn_yes);
+                                if !hdc.is_null() {
+                                    let hfont = SendMessageW(btn_yes, WM_GETFONT, 0, 0)
+                                        as *mut core::ffi::c_void;
+                                    let old_font = if !hfont.is_null() {
+                                        SelectObject(hdc, hfont)
+                                    } else {
+                                        std::ptr::null_mut()
+                                    };
+                                    let mut sz = Size { cx: 0, cy: 0 };
+                                    let text_len = ctx.open_label_w.len().saturating_sub(1) as i32;
+                                    if GetTextExtentPoint32W(
+                                        hdc,
+                                        ctx.open_label_w.as_ptr(),
+                                        text_len,
+                                        &mut sz,
+                                    ) != 0
+                                    {
+                                        needed_w = (sz.cx + 28).max(cur_w);
+                                    }
+                                    if !old_font.is_null() {
+                                        SelectObject(hdc, old_font);
+                                    }
+                                    ReleaseDC(btn_yes, hdc);
+                                }
+
+                                if needed_w > cur_w {
+                                    let extra = needed_w - cur_w;
+                                    let new_x = (pt.x - extra).max(12);
+                                    let final_w = (pt.x + cur_w - new_x).max(cur_w);
+                                    MoveWindow(btn_yes, new_x, pt.y, final_w, cur_h, 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        unsafe { CallNextHookEx(next_hook, ncode, wparam, lparam) }
     }
 
     thread::spawn(move || {
+        const WH_CBT: i32 = 5;
+        const MB_YESNO: u32 = 0x0000_0004;
+        const MB_ICONINFORMATION: u32 = 0x0000_0040;
+        const MB_DEFBUTTON2: u32 = 0x0000_0100;
+        const IDYES: i32 = 6;
+
         let wide_title: Vec<u16> = OsStr::new(&title)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -874,20 +1262,64 @@ fn show_completion_dialog_and_notify(title: String, message: String, tx: Sender<
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        unsafe {
+        let open_label_w: Vec<u16> = OsStr::new(&open_btn_label)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok_label_w: Vec<u16> = OsStr::new(&ok_btn_label)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let hook = unsafe {
+            SetWindowsHookExW(WH_CBT, cbt_proc, std::ptr::null_mut(), GetCurrentThreadId())
+        };
+
+        HOOK_CTX.with(|cell| {
+            *cell.borrow_mut() = Some(HookCtx {
+                hook,
+                open_label_w,
+                ok_label_w,
+                hwnd_store: hwnd_store.clone(),
+            });
+        });
+
+        let result = unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
                 wide_msg.as_ptr(),
                 wide_title.as_ptr(),
-                0x40,
-            );
+                MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2,
+            )
+        };
+
+        HOOK_CTX.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        if !hook.is_null() {
+            unsafe {
+                UnhookWindowsHookEx(hook);
+            }
+        }
+        hwnd_store.store(0, Ordering::SeqCst);
+
+        if result == IDYES {
+            open_file_location_and_select(&file_path);
         }
         let _ = tx.send(WorkerMsg::DoneDialogClosed);
     });
 }
 
 #[cfg(not(windows))]
-fn show_completion_dialog_and_notify(_title: String, _message: String, tx: Sender<WorkerMsg>) {
+fn show_completion_dialog_and_notify(
+    _title: String,
+    _message: String,
+    _file_path: String,
+    _open_btn_label: String,
+    _ok_btn_label: String,
+    _hwnd_store: Arc<AtomicIsize>,
+    tx: Sender<WorkerMsg>,
+) {
     let _ = tx.send(WorkerMsg::DoneDialogClosed);
 }
 
@@ -1029,6 +1461,7 @@ struct Palette {
     disabled_text: Color32,
     disabled_border: Color32,
     cancel_red: Color32,
+    done_green: Color32,
 }
 
 fn get_palette(dark: bool) -> Palette {
@@ -1038,12 +1471,13 @@ fn get_palette(dark: bool) -> Palette {
             surface: Color32::from_rgb(24, 29, 40),
             surface_alt: Color32::from_rgb(33, 40, 55),
             border: Color32::from_rgb(52, 62, 84),
-            text: Color32::from_rgb(236, 240, 248),
+            text: Color32::from_rgb(248, 250, 255),
             accent: Color32::from_rgb(79, 140, 255),
             disabled_bg: Color32::from_rgb(24, 28, 37),
-            disabled_text: Color32::from_rgb(84, 94, 114),
+            disabled_text: Color32::from_rgb(112, 124, 148),
             disabled_border: Color32::from_rgb(38, 45, 60),
             cancel_red: Color32::from_rgb(214, 62, 78),
+            done_green: Color32::from_rgb(34, 168, 92),
         }
     } else {
         Palette {
@@ -1051,12 +1485,13 @@ fn get_palette(dark: bool) -> Palette {
             surface: Color32::from_rgb(255, 255, 255),
             surface_alt: Color32::from_rgb(235, 240, 248),
             border: Color32::from_rgb(206, 214, 228),
-            text: Color32::from_rgb(24, 29, 40),
+            text: Color32::from_rgb(14, 18, 26),
             accent: Color32::from_rgb(37, 99, 235),
             disabled_bg: Color32::from_rgb(238, 241, 247),
-            disabled_text: Color32::from_rgb(158, 167, 182),
+            disabled_text: Color32::from_rgb(132, 142, 158),
             disabled_border: Color32::from_rgb(220, 226, 236),
             cancel_red: Color32::from_rgb(208, 48, 66),
+            done_green: Color32::from_rgb(22, 163, 74),
         }
     }
 }
@@ -1116,10 +1551,8 @@ fn icon_text_button(
 
 impl AppState {
     fn active_locale(&self) -> &LoadedLocale {
-        self.locales
-            .iter()
-            .find(|l| l.code == self.settings.locale)
-            .unwrap_or(&self.locales[0])
+        let idx = resolve_locale_index(&self.locales, &self.settings.locale, &self.system_locale);
+        &self.locales[idx]
     }
 
     fn t(&self, key: &str, fallback: &str) -> String {
@@ -1129,10 +1562,11 @@ impl AppState {
     fn open_settings(&mut self) {
         self.locales = ensure_en_locale_and_load();
         self.system_is_light = query_system_is_light_once();
-        if !self.locales.iter().any(|l| l.code == self.settings.locale) {
-            if let Some(first) = self.locales.first() {
-                self.settings.locale = first.code.clone();
-            }
+        self.system_locale = query_system_locale_once();
+        if !self.settings.locale.eq_ignore_ascii_case(LOCALE_SYSTEM)
+            && !self.locales.iter().any(|l| l.code == self.settings.locale)
+        {
+            self.settings.locale = LOCALE_SYSTEM.to_string();
         }
         self.saved_snapshot = self.settings.clone();
         self.is_lang_dropdown_open = false;
@@ -1163,11 +1597,14 @@ impl AppState {
     }
 
     fn cancel_download_to_main(&mut self) {
+        close_native_dialog(&self.done_dialog_hwnd);
         self.stop_download_child();
         self.is_log_mode = false;
         self.is_download_running = false;
         self.waiting_for_done_dialog = false;
         self.active_download_kind = None;
+        self.download_started_at = None;
+        self.completed_file_path = None;
         self.download_logs.clear();
         self.last_line_is_cr = false;
         self.download_progress = 0.0;
@@ -1178,12 +1615,15 @@ impl AppState {
     }
 
     fn reset_all(&mut self) {
+        close_native_dialog(&self.done_dialog_hwnd);
         self.stop_download_child();
         self.url_input.clear();
         self.is_log_mode = false;
         self.is_download_running = false;
         self.waiting_for_done_dialog = false;
         self.active_download_kind = None;
+        self.download_started_at = None;
+        self.completed_file_path = None;
         self.download_logs.clear();
         self.last_line_is_cr = false;
         self.download_progress = 0.0;
@@ -1211,6 +1651,8 @@ impl AppState {
         self.is_download_running = true;
         self.waiting_for_done_dialog = false;
         self.active_download_kind = Some(kind);
+        self.download_started_at = Some(SystemTime::now());
+        self.completed_file_path = None;
         self.download_logs.clear();
         self.last_line_is_cr = false;
         self.download_progress = 0.0;
@@ -1299,7 +1741,121 @@ impl AppState {
         }
     }
 
+    fn resolve_completed_file_path(&self) -> String {
+        if let Some(p) = &self.completed_file_path {
+            if PathBuf::from(p).is_file() {
+                return p.clone();
+            }
+        }
+
+        let dir = PathBuf::from(if self.settings.download_dir.trim().is_empty() {
+            default_downloads_dir_string()
+        } else {
+            self.settings.download_dir.trim().to_string()
+        });
+
+        let expected_ext = match self.active_download_kind {
+            Some(DownloadKind::Audio) => Some("mp3"),
+            Some(DownloadKind::Video) => Some("mp4"),
+            None => None,
+        };
+        let cutoff = self
+            .download_started_at
+            .and_then(|t| t.checked_sub(Duration::from_secs(2)));
+
+        let mut best_preferred: Option<(SystemTime, PathBuf)> = None;
+        let mut best_any: Option<(SystemTime, PathBuf)> = None;
+
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let Ok(modified) = meta.modified() else {
+                    continue;
+                };
+                if let Some(c) = cutoff {
+                    if modified < c {
+                        continue;
+                    }
+                }
+                let is_preferred = expected_ext
+                    .map(|ext| {
+                        path.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case(ext))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+
+                if is_preferred {
+                    if best_preferred
+                        .as_ref()
+                        .map(|(t, _)| modified > *t)
+                        .unwrap_or(true)
+                    {
+                        best_preferred = Some((modified, path.clone()));
+                    }
+                }
+                if best_any
+                    .as_ref()
+                    .map(|(t, _)| modified > *t)
+                    .unwrap_or(true)
+                {
+                    best_any = Some((modified, path));
+                }
+            }
+        }
+
+        if let Some((_, p)) = best_preferred.or(best_any) {
+            return p.to_string_lossy().to_string();
+        }
+
+        self.completed_file_path
+            .clone()
+            .unwrap_or_else(|| self.settings.download_dir.clone())
+    }
+
     fn handle_log_line(&mut self, text: String, is_cr: bool) {
+        let trimmed = text.trim();
+        if let Some(rest) = trimmed.strip_prefix("[ExtractAudio] Destination:") {
+            let p = rest.trim().trim_matches('"');
+            if !p.is_empty() {
+                self.completed_file_path = Some(p.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[Merger] Merging formats into ") {
+            let p = rest.trim().trim_matches('"');
+            if !p.is_empty() {
+                self.completed_file_path = Some(p.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[Metadata] Adding metadata to ") {
+            let p = rest.trim().trim_matches('"');
+            if !p.is_empty() {
+                self.completed_file_path = Some(p.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[EmbedThumbnail] ffmpeg: Adding thumbnail to ") {
+            let p = rest.trim().trim_matches('"');
+            if !p.is_empty() {
+                self.completed_file_path = Some(p.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[download] Destination:") {
+            let p = rest.trim().trim_matches('"');
+            if !p.is_empty() {
+                self.completed_file_path = Some(p.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[download] ") {
+            if let Some(p) = rest.strip_suffix(" has already been downloaded") {
+                let clean = p.trim().trim_matches('"');
+                if !clean.is_empty() {
+                    self.completed_file_path = Some(clean.to_string());
+                }
+            }
+        }
+
         if let Some(pct) = parse_download_percent(&text) {
             self.download_progress = pct;
             self.is_post_processing = false;
@@ -1334,10 +1890,10 @@ impl AppState {
                 match msg {
                     WorkerMsg::LocalesSynced => {
                         self.locales = ensure_en_locale_and_load();
-                        if !self.locales.iter().any(|l| l.code == self.settings.locale) {
-                            if let Some(first) = self.locales.first() {
-                                self.settings.locale = first.code.clone();
-                            }
+                        if !self.settings.locale.eq_ignore_ascii_case(LOCALE_SYSTEM)
+                            && !self.locales.iter().any(|l| l.code == self.settings.locale)
+                        {
+                            self.settings.locale = LOCALE_SYSTEM.to_string();
                         }
                         ctx.request_repaint();
                     }
@@ -1416,11 +1972,22 @@ impl AppState {
                             self.t("done_audio_default", "Audio download complete")
                         }
                     };
+                    let display_path = self.resolve_completed_file_path();
                     let notif_title = self.t("done_title", "Download Complete");
-                    let notif_body = format!("{kind_label}\n{}", self.settings.download_dir);
+                    let notif_body = format!("{kind_label}\n{display_path}");
+                    let open_btn_label = self.t("open_file_location", "Open File Location");
+                    let ok_btn_label = self.t("ok", "OK");
 
                     if let Some(tx) = &self.tx {
-                        show_completion_dialog_and_notify(notif_title, notif_body, tx.clone());
+                        show_completion_dialog_and_notify(
+                            notif_title,
+                            notif_body,
+                            display_path,
+                            open_btn_label,
+                            ok_btn_label,
+                            self.done_dialog_hwnd.clone(),
+                            tx.clone(),
+                        );
                     } else {
                         dialog_closed = true;
                     }
@@ -1453,7 +2020,7 @@ impl AppState {
         ui.painter()
             .rect_filled(card_rect, Rounding::same(12.0), palette.surface);
         ui.painter()
-            .rect_stroke(card_rect, Rounding::same(12.0), Stroke::new(1.0, palette.border));
+            .rect_stroke(card_rect, Rounding::same(12.0), Stroke::new(1.0_f32, palette.border));
 
         let inner = card_rect.shrink(22.0);
         let mut chosen_locale: Option<String> = None;
@@ -1499,7 +2066,7 @@ impl AppState {
                     let stroke = if selected {
                         Stroke::NONE
                     } else {
-                        Stroke::new(1.0, palette.border)
+                        Stroke::new(1.0_f32, palette.border)
                     };
                     let label = self.t(key, fb);
                     if icon_text_button(
@@ -1555,14 +2122,18 @@ impl AppState {
                 ui.painter()
                     .rect_filled(drop_rect, Rounding::same(8.0), actual_fill);
                 ui.painter()
-                    .rect_stroke(drop_rect, Rounding::same(8.0), Stroke::new(1.0, border_col));
+                    .rect_stroke(drop_rect, Rounding::same(8.0), Stroke::new(1.0_f32, border_col));
 
-                let current_label = self
-                    .locales
-                    .iter()
-                    .find(|l| l.code == self.settings.locale)
-                    .map(|l| l.display_label())
-                    .unwrap_or_else(|| self.settings.locale.clone());
+                let current_label = if self.settings.locale.eq_ignore_ascii_case(LOCALE_SYSTEM) {
+                    let resolved = self.active_locale().display_label();
+                    format!("{} ({})", self.t("language_system", "System"), resolved)
+                } else {
+                    self.locales
+                        .iter()
+                        .find(|l| l.code == self.settings.locale)
+                        .map(|l| l.display_label())
+                        .unwrap_or_else(|| self.settings.locale.clone())
+                };
 
                 let galley = ui.painter().layout_no_wrap(
                     current_label,
@@ -1577,7 +2148,7 @@ impl AppState {
 
                 let ax = drop_rect.max.x - 16.0;
                 let ay = drop_rect.center().y;
-                let arrow_stroke = Stroke::new(1.5, palette.text);
+                let arrow_stroke = Stroke::new(1.5_f32, palette.text);
                 if self.is_lang_dropdown_open {
                     ui.painter().line_segment(
                         [egui::pos2(ax - 4.0, ay + 2.0), egui::pos2(ax, ay - 2.0)],
@@ -1609,7 +2180,7 @@ impl AppState {
                     &open_folder_label,
                     palette.text,
                     palette.surface_alt,
-                    Stroke::new(1.0, palette.accent),
+                    Stroke::new(1.0_f32, palette.accent),
                     Vec2::new(btn_w, 34.0),
                 ) {
                     open_folder_in_explorer(&locales_dir());
@@ -1636,7 +2207,7 @@ impl AppState {
                 ui.painter().rect_stroke(
                     path_rect,
                     Rounding::same(8.0),
-                    Stroke::new(1.0, palette.border),
+                    Stroke::new(1.0_f32, palette.border),
                 );
                 let text_rect = path_rect.shrink2(Vec2::new(12.0, 6.0));
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(text_rect), |ui| {
@@ -1656,7 +2227,7 @@ impl AppState {
                     &browse_label,
                     palette.text,
                     palette.surface_alt,
-                    Stroke::new(1.0, palette.accent),
+                    Stroke::new(1.0_f32, palette.accent),
                     Vec2::new(btn_w, 34.0),
                 ) {
                     if let Some(picked) = pick_folder_dialog(&self.settings.download_dir) {
@@ -1699,7 +2270,7 @@ impl AppState {
                     .color(palette.text),
             )
             .fill(palette.surface_alt)
-            .stroke(Stroke::new(1.0, palette.border))
+            .stroke(Stroke::new(1.0_f32, palette.border))
             .rounding(Rounding::same(8.0));
 
             if ui.put(cancel_rect, cancel_btn).clicked() {
@@ -1709,11 +2280,15 @@ impl AppState {
 
         if self.is_lang_dropdown_open && dropdown_anchor != egui::Rect::NOTHING {
             let item_h = 34.0;
-            let menu_h = (self.locales.len() as f32) * item_h + 8.0;
+            let total_items = self.locales.len() + 1;
+            let menu_h = (total_items as f32) * item_h + 8.0;
             let menu_rect = egui::Rect::from_min_size(
                 egui::pos2(dropdown_anchor.min.x, dropdown_anchor.max.y + 4.0),
                 Vec2::new(dropdown_anchor.width(), menu_h),
             );
+
+            let sys_resolved = self.active_locale().display_label();
+            let sys_opt_label = format!("{} ({})", self.t("language_system", "System"), sys_resolved);
 
             let _ = egui::Area::new(egui::Id::new("lang_dropdown_popup"))
                 .order(egui::Order::Foreground)
@@ -1727,14 +2302,62 @@ impl AppState {
                     ui.painter().rect_stroke(
                         bg_rect,
                         Rounding::same(8.0),
-                        Stroke::new(1.2, palette.accent),
+                        Stroke::new(1.2_f32, palette.accent),
                     );
+
+                    // 第 0 項：依系統語言自動選擇 (System)
+                    {
+                        let row_rect = egui::Rect::from_min_size(
+                            egui::pos2(bg_rect.min.x + 4.0, bg_rect.min.y + 4.0),
+                            Vec2::new(bg_rect.width() - 8.0, item_h),
+                        );
+                        let resp = ui.interact(
+                            row_rect,
+                            egui::Id::new("lang_opt_system"),
+                            egui::Sense::click(),
+                        );
+                        let is_cur = self.settings.locale.eq_ignore_ascii_case(LOCALE_SYSTEM);
+                        if is_cur {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                Rounding::same(6.0),
+                                palette.accent.linear_multiply(0.25),
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                Rounding::same(6.0),
+                                palette.surface_alt,
+                            );
+                        }
+                        let txt_col = if is_cur {
+                            palette.accent
+                        } else {
+                            palette.text
+                        };
+                        let g = ui.painter().layout_no_wrap(
+                            sys_opt_label.clone(),
+                            FontId::proportional(13.0),
+                            txt_col,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                row_rect.min.x + 12.0,
+                                row_rect.center().y - g.size().y * 0.5,
+                            ),
+                            g,
+                            txt_col,
+                        );
+                        if resp.clicked() {
+                            chosen_locale = Some(LOCALE_SYSTEM.to_string());
+                        }
+                    }
 
                     for (idx, loc) in self.locales.iter().enumerate() {
                         let row_rect = egui::Rect::from_min_size(
                             egui::pos2(
                                 bg_rect.min.x + 4.0,
-                                bg_rect.min.y + 4.0 + idx as f32 * item_h,
+                                bg_rect.min.y + 4.0 + (idx + 1) as f32 * item_h,
                             ),
                             Vec2::new(bg_rect.width() - 8.0, item_h),
                         );
@@ -2194,19 +2817,28 @@ impl eframe::App for AppState {
                         });
                     });
 
-                    let cancel_label = self.t("cancel", "Cancel");
-                    let cancel_btn = egui::Button::new(
-                        RichText::new(cancel_label)
+                    let (action_label, action_color) = if self.waiting_for_done_dialog {
+                        (self.t("done_btn", "Done"), palette.done_green)
+                    } else {
+                        (self.t("cancel", "Cancel"), palette.cancel_red)
+                    };
+
+                    let action_btn = egui::Button::new(
+                        RichText::new(action_label)
                             .size(14.0)
                             .strong()
                             .color(Color32::WHITE.linear_multiply(log_alpha)),
                     )
-                    .fill(palette.cancel_red.linear_multiply(log_alpha))
+                    .fill(action_color.linear_multiply(log_alpha))
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(8.0));
 
-                    if ui.put(cancel_rect, cancel_btn).clicked() {
-                        self.cancel_download_to_main();
+                    if ui.put(cancel_rect, action_btn).clicked() {
+                        if self.waiting_for_done_dialog {
+                            self.reset_all();
+                        } else {
+                            self.cancel_download_to_main();
+                        }
                     }
                 }
             });

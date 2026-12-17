@@ -28,6 +28,10 @@
     "done_title": "下載完成",
     "done_audio_default": "音訊下載完成",
     "done_video_default": "影像下載完成",
-    "waiting_close_dialog": "100.0%（等待關閉通知視窗）"
+    "waiting_close_dialog": "100.0%（等待關閉通知視窗）",
+    "language_system": "系統",
+    "done_btn": "完成",
+    "open_file_location": "開啟檔案位置",
+    "ok": "確定"
   }
 }

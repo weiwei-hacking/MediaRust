@@ -28,6 +28,10 @@
     "done_title": "ダウンロード完了",
     "done_audio_default": "音声のダウンロードが完了しました",
     "done_video_default": "映像のダウンロードが完了しました",
-    "waiting_close_dialog": "100.0%（通知ダイアログを閉じてください）"
+    "waiting_close_dialog": "100.0%（通知ダイアログを閉じてください）",
+    "language_system": "システム",
+    "done_btn": "完了",
+    "open_file_location": "ファイルの場所を開く",
+    "ok": "OK"
   }
 }

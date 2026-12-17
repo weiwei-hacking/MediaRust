@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -125,6 +125,7 @@ struct AppState {
     url_input: String,
     is_log_mode: bool,
     is_download_running: bool,
+    is_download_failed: bool,
     waiting_for_done_dialog: bool,
     copied_notice_until: f64,
     active_download_kind: Option<DownloadKind>,
@@ -134,6 +135,7 @@ struct AppState {
     is_post_processing: bool,
     post_stage_label: String,
     download_child: Option<Child>,
+    updater_child: Arc<Mutex<Option<Child>>>,
     download_started_at: Option<SystemTime>,
     completed_file_path: Option<String>,
     done_dialog_hwnd: Arc<AtomicIsize>,
@@ -215,6 +217,7 @@ fn build_default_en_us_locale() -> LocaleFile {
     s.insert("converting_mp3".into(), "Converting to MP3...".into());
     s.insert("embedding_meta".into(), "Embedding thumbnail & metadata...".into());
     s.insert("processing".into(), "Processing...".into());
+    s.insert("download_failed".into(), "Download Failed".into());
     s.insert(
         "done_log_hint".into(),
         "[Done] Completed. Close the notification dialog to return.".into(),
@@ -520,15 +523,52 @@ fn spawn_online_fonts_sync(tx: Sender<WorkerMsg>) {
     });
 }
 
-fn spawn_yt_dlp_silent_update() {
-    thread::spawn(|| {
-        let _ = make_hidden_command("yt-dlp")
+fn spawn_yt_dlp_silent_update(updater_slot: Arc<Mutex<Option<Child>>>) {
+    thread::spawn(move || {
+        let Ok(child) = make_hidden_command("yt-dlp")
             .arg("-U")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+        else {
+            return;
+        };
+
+        if let Ok(mut guard) = updater_slot.lock() {
+            *guard = Some(child);
+        }
+
+        // 等待背景更新結束（若主執行緒要開始下載會先主動終止它）
+        loop {
+            let done = match updater_slot.lock() {
+                Ok(mut guard) => match guard.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            *guard = None;
+                            true
+                        }
+                        Ok(None) => false,
+                    },
+                    None => true,
+                },
+                Err(_) => true,
+            };
+            if done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
     });
+}
+
+fn stop_updater_if_running(updater_slot: &Arc<Mutex<Option<Child>>>) {
+    if let Ok(mut guard) = updater_slot.lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn open_folder_in_explorer(dir_path: &PathBuf) {
@@ -945,9 +985,10 @@ impl Default for AppState {
         let system_is_light = query_system_is_light_once();
         let system_locale = query_system_locale_once();
         let (bg_tx, bg_rx) = mpsc::channel();
+        let updater_child = Arc::new(Mutex::new(None));
         spawn_github_locales_sync(bg_tx.clone());
         spawn_online_fonts_sync(bg_tx);
-        spawn_yt_dlp_silent_update();
+        spawn_yt_dlp_silent_update(updater_child.clone());
 
         Self {
             settings,
@@ -960,6 +1001,7 @@ impl Default for AppState {
             url_input: String::new(),
             is_log_mode: false,
             is_download_running: false,
+            is_download_failed: false,
             waiting_for_done_dialog: false,
             copied_notice_until: 0.0,
             active_download_kind: None,
@@ -969,6 +1011,7 @@ impl Default for AppState {
             is_post_processing: false,
             post_stage_label: String::new(),
             download_child: None,
+            updater_child,
             download_started_at: None,
             completed_file_path: None,
             done_dialog_hwnd: Arc::new(AtomicIsize::new(0)),
@@ -1601,6 +1644,7 @@ impl AppState {
         self.stop_download_child();
         self.is_log_mode = false;
         self.is_download_running = false;
+        self.is_download_failed = false;
         self.waiting_for_done_dialog = false;
         self.active_download_kind = None;
         self.download_started_at = None;
@@ -1620,6 +1664,7 @@ impl AppState {
         self.url_input.clear();
         self.is_log_mode = false;
         self.is_download_running = false;
+        self.is_download_failed = false;
         self.waiting_for_done_dialog = false;
         self.active_download_kind = None;
         self.download_started_at = None;
@@ -1646,9 +1691,12 @@ impl AppState {
         };
         let _ = fs::create_dir_all(&target_dir);
 
+        // 若背景 yt-dlp -U 還在執行，先終止它避免與下載行程搶檔案鎖定或頻寬
+        stop_updater_if_running(&self.updater_child);
         self.stop_download_child();
         self.is_log_mode = true;
         self.is_download_running = true;
+        self.is_download_failed = false;
         self.waiting_for_done_dialog = false;
         self.active_download_kind = Some(kind);
         self.download_started_at = Some(SystemTime::now());
@@ -1663,6 +1711,9 @@ impl AppState {
             DownloadKind::Audio => vec![
                 "--newline".into(),
                 "--windows-filenames".into(),
+                "--force-overwrites".into(),
+                "--concurrent-fragments".into(),
+                "4".into(),
                 "-x".into(),
                 "--audio-format".into(),
                 "mp3".into(),
@@ -1680,6 +1731,9 @@ impl AppState {
             DownloadKind::Video => vec![
                 "--newline".into(),
                 "--windows-filenames".into(),
+                "--force-overwrites".into(),
+                "--concurrent-fragments".into(),
+                "4".into(),
                 "-f".into(),
                 "bv*+ba/b".into(),
                 "--merge-output-format".into(),
@@ -1715,6 +1769,7 @@ impl AppState {
             .env("PYTHONIOENCODING", "utf-8")
             .env("PYTHONUTF8", "1")
             .args(&args)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
@@ -1858,7 +1913,14 @@ impl AppState {
 
         if let Some(pct) = parse_download_percent(&text) {
             self.download_progress = pct;
-            self.is_post_processing = false;
+            if pct >= 1.0 {
+                self.is_post_processing = true;
+                if self.post_stage_label.is_empty() {
+                    self.post_stage_label = self.t("processing", "Processing...");
+                }
+            } else {
+                self.is_post_processing = false;
+            }
         } else if text.contains("[Merger]") {
             self.download_progress = 1.0;
             self.is_post_processing = true;
@@ -1995,6 +2057,7 @@ impl AppState {
                 }
                 Err(err) => {
                     self.is_post_processing = false;
+                    self.is_download_failed = true;
                     self.download_logs.push(format!("[{err}]"));
                     ctx.request_repaint();
                 }
@@ -2433,6 +2496,7 @@ impl AppState {
 impl Drop for AppState {
     fn drop(&mut self) {
         self.stop_download_child();
+        stop_updater_if_running(&self.updater_child);
     }
 }
 
@@ -2763,6 +2827,19 @@ impl eframe::App for AppState {
                             Color32::WHITE.linear_multiply(log_alpha),
                         );
                         ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                    } else if self.is_download_failed {
+                        ui.painter().rect_filled(
+                            progress_rect,
+                            Rounding::same(6.0),
+                            palette.cancel_red.linear_multiply(log_alpha),
+                        );
+                        ui.painter().text(
+                            progress_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            self.t("download_failed", "Download Failed"),
+                            FontId::proportional(11.5),
+                            Color32::WHITE.linear_multiply(log_alpha),
+                        );
                     } else {
                         let pct = self.download_progress.clamp(0.0, 1.0);
                         let fill_w = progress_rect.width() * pct;

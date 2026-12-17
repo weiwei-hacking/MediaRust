@@ -28,6 +28,10 @@
     "done_title": "اكتمل التنزيل",
     "done_audio_default": "اكتمل تنزيل الصوت",
     "done_video_default": "اكتمل تنزيل الفيديو",
-    "waiting_close_dialog": "100.0% (أغلق نافذة الإشعار)"
+    "waiting_close_dialog": "100.0% (أغلق نافذة الإشعار)",
+    "language_system": "النظام",
+    "done_btn": "تم",
+    "open_file_location": "فتح موقع الملف",
+    "ok": "حسناً"
   }
 }

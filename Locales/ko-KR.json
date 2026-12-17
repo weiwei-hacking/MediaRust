@@ -28,6 +28,10 @@
     "done_title": "다운로드 완료",
     "done_audio_default": "오디오 다운로드 완료",
     "done_video_default": "비디오 다운로드 완료",
-    "waiting_close_dialog": "100.0% (알림 창을 닫아주세요)"
+    "waiting_close_dialog": "100.0% (알림 창을 닫아주세요)",
+    "language_system": "시스템",
+    "done_btn": "완료",
+    "open_file_location": "파일 위치 열기",
+    "ok": "확인"
   }
 }

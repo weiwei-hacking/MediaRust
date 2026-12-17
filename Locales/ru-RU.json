@@ -29,5 +29,9 @@
     "done_audio_default": "Загрузка аудио завершена",
     "done_video_default": "Загрузка видео завершена",
     "waiting_close_dialog": "100.0% (Закройте окно уведомления)"
+    "language_system": "Система",
+    "done_btn": "Готово",
+    "open_file_location": "Открыть расположение файла",
+    "ok": "окей"
   }
 }
